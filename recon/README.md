@@ -1,0 +1,128 @@
+# NASA VDP recon toolkit
+
+Polite reconnaissance for the **NASA Vulnerability Disclosure Program on Bugcrowd**
+(<https://bugcrowd.com/nasa-vdp>). Built for manual research against `globe.gov`,
+`nasa.gov`, and `usgeo.gov` (plus their subdomains).
+
+> **Not a vulnerability scanner.** It performs passive discovery and low-rate, GET-only
+> observation. It does not fuzz, brute-force, authenticate, submit forms, or send exploit
+> payloads. Everything in the output is a lead for manual review, not a finding.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `reconlib.py` | Polite HTTP client, scope checks, passive sources, HTML/JS parsing, tech fingerprinting |
+| `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, reports |
+| `output/<domain>/` | Results for each target (`summary.json`, `report.md`, lists, `raw/`) |
+
+## Usage
+
+```bash
+# Full run (recommended for the selected target)
+python3 nasa-vdp/recon.py globe.gov
+
+# Passive only — subdomains + historical URLs, no requests to NASA hosts
+python3 nasa-vdp/recon.py nasa.gov --passive-only
+
+# Useful knobs
+python3 nasa-vdp/recon.py globe.gov \
+  --max-pages 150 --max-depth 2 --max-js 50 \
+  --max-hosts 250 --delay 0.35 --timeout 12 \
+  --max-wayback 3000 --max-commoncrawl 3000 --certspotter-pages 10
+```
+
+### Options
+
+| Flag | Default | Meaning |
+|---|---:|---|
+| `--passive-only` | off | Only query third-party passive sources; don't touch NASA hosts |
+| `--delay` | `0.4` | Global minimum spacing between outbound requests (seconds) |
+| `--workers` | `4` | Homepage-probe workers (all requests share the global limiter) |
+| `--max-hosts` | `250` | Cap on hosts probed |
+| `--max-pages` | `150` | Cap on crawl page fetches |
+| `--max-depth` | `2` | Crawl link depth from homepage/sitemap seeds |
+| `--max-js` | `40` | Cap on in-scope JS files downloaded and analyzed |
+| `--max-wayback` | `3000` | Wayback CDX URL cap |
+| `--max-commoncrawl` | `3000` | Common Crawl URL cap |
+| `--certspotter-pages` | `10` | Cert Spotter pages (100 certs/page) |
+| `--no-wayback` | off | Skip Wayback CDX |
+| `--skip-dns` | off | Skip DNS resolution |
+| `--out` | `output/<domain>` | Output directory |
+| `--unsafe-any-domain` | off | Bypass the NASA VDP root allowlist (separate authorization only) |
+
+### Safety rails baked in
+
+- Root allowlist: only `nasa.gov`, `usgeo.gov`, `globe.gov` unless explicitly overridden.
+- Every URL/host is re-validated against the root domain before request or crawl.
+- Only `GET`; no form submission, no login attempts, no mutation endpoints.
+- Skips logout/delete/reset/checkout/cart-like paths and binary/static files for crawling.
+- Honours `robots.txt` `Disallow` rules for crawling (homepage and standard files are still read once).
+- Global rate limiter; browser-like UA with `NASA-VDP-Recon/1.0` identifier; 1 retry on 502/503/504 only.
+- AWS WAF challenges (`x-amzn-waf-action: challenge`) are detected and skipped — not bypassed.
+- Bounded body sizes, redirect targets checked for scope, no out-of-scope requests.
+- Cookie values and JS secret values are **not** stored; only cookie names/flags and keyword identifiers.
+
+## What it collects
+
+**Passive (third-party sources)**
+- HackerTarget host search, Cert Spotter certificate transparency, RapidDNS, urlscan.io search
+- Common Crawl index (latest crawl), Wayback CDX (collapsed 200 URLs)
+- Root DNS: NS, MX, TXT, A, AAAA, SOA, CAA (via `dig`)
+
+**Active (in-scope, gentle)**
+- DNS resolution of discovered hosts
+- Homepage probe for every discovered host (HTTPS with HTTP fallback)
+- HTML parse: title, meta, links, scripts, inline scripts, resources, iframes, comments, forms + inputs
+- `robots.txt`, `sitemap.xml` (bounded recursion), `/.well-known/security.txt`
+- Same-scope crawl (round-robin across hosts, depth-limited, robots-aware)
+- In-scope JS download + URL/endpoint/param extraction + source-map references + keyword identifiers
+- Public Swagger/OpenAPI specs discovered in pages/JS: paths, methods, parameters, summaries
+- Fingerprinting: server/powered-by headers, cookies, WordPress/Drupal/Joomla/Liferay, React/Next/Vue/Angular, jQuery/Bootstrap/Moment, Swagger UI, GraphQL, etc.
+
+## Output layout (`output/<domain>/`)
+
+| File | Contents |
+|---|---|
+| `report.md` | Human-readable summary, live hosts table, leads grouped for manual review |
+| `summary.json` | Full structured data: hosts, pages, JS, API docs, params, leads, failures |
+| `subdomains.txt` | All unique in-scope subdomains discovered |
+| `hosts_live.tsv` | Live hosts with status, title, server, tech, final URL |
+| `dead_hosts.txt` | Unresolved/failed hosts and errors |
+| `urls.txt` | All captured in-scope URLs (passive + crawl + JS + API specs) |
+| `external_urls.txt` | Referenced out-of-scope URLs (for awareness only — do not test) |
+| `sitemap_urls.txt` | URLs harvested from robots/sitemaps |
+| `endpoints_interesting.txt` | Scored in-scope URLs (API/auth/file/query hints) |
+| `api_endpoints.txt` | API-like URLs |
+| `api_docs_paths.txt` | Endpoints parsed from public Swagger/OpenAPI specs |
+| `auth_endpoints.txt` | Auth-related URLs |
+| `parameters.txt` / `parameters.json` | Parameter names, counts, sample URLs |
+| `forms.json` | Forms with actions, methods, input names/types |
+| `js_files.txt` | In-scope and external JS URLs seen |
+| `js_interesting.txt` | JS/inline sources with keyword identifiers (no values) |
+| `source_maps.txt` | Referenced source maps |
+| `cloud_refs.txt` | Referenced cloud/third-party URLs (do not test out-of-scope) |
+| `passive_sources.json` | Per-source host/URL counts and errors |
+| `raw/hosts/` | Saved homepage HTML per live host |
+| `raw/pages/` | Saved crawled HTML pages |
+| `raw/js/` | Saved in-scope JS files |
+| `raw/docs/` | Saved public Swagger/OpenAPI JSON specs |
+
+## Target selection (Dec 2026 baseline)
+
+| Target | Subdomains found | Notes |
+|---|---:|---|
+| `nasa.gov` | 249 (limited passive run) | Massive, WordPress, heavily hunted; ~19k accepted reports on the program |
+| `globe.gov` | 78 | Many `dev`/`staging`/`new` hosts, Liferay portal, Tomcat, Express/Swagger API, Angular app — best ROI |
+| `usgeo.gov` | 2 | Tiny static-style site (apex + `www`) |
+
+`globe.gov` was chosen for the full run: highest accessible feature/attack surface per host,
+less saturation than `nasa.gov`, and several live non-production-looking environments in scope.
+
+## Program rules to keep in mind
+
+- Verify the live scope on Bugcrowd before every session (`nasa.gov`, `usgeo.gov`, `globe.gov` + subdomains).
+- Out of scope by policy: DoS/rate-limit/spam, social engineering, scan-only reports, missing-header/TLS/version-disclosure reports, `/wp-json/wp/v2/users`, `xmlrpc.php`, directory listing, clickjacking without sensitive action, known-vulnerable libraries without a working PoC, verbose errors.
+- No compensation; LORs only for validated, accepted, fixed P1–P4 reports.
+- Stop immediately if non-public sensitive data appears; report only through Bugcrowd; keep findings confidential per program terms.
+- Lead → validated → impact → reproducible PoC → report. Do not submit automated scan output.
