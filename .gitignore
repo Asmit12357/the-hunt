@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Recon run outputs (kept locally, not committed)
+recon/output/
+*.log
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
