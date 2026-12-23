@@ -1,0 +1,9 @@
+{
+  "flags": "-iE",
+  "patterns": [
+    "[?&](id|uid|uuid|guid|user_?id|userid|account_?id|accountid|profile_?id|profileid|owner_?id|ownerid|member_?id|memberid|customer_?id|customerid|client_?id|clientid|org_?id|orgid|tenant_?id|tenantid|team_?id|teamid|project_?id|projectid|object_?id|objectid|item_?id|itemid|order_?id|orderid|invoice_?id|invoiceid|file_?id|fileid|doc_?id|document_?id|docid|record_?id|recordid|report_?id|reportid|ticket_?id|ticketid|message_?id|messageid|session_?id|sessionid|parent_?id|parentid|child_?id|childid|ref|reference)=",
+    "/(api/)?(v[0-9]+/)?(users?|accounts?|profiles?|members?|customers?|clients?|owners?|orders?|invoices?|files?|documents?|records?|items?|objects?|reports?|tickets?|messages?|projects?|teams?|orgs?|organizations?|tenants?|sites?|pages?)/[0-9]{1,12}([/?#&]|$)",
+    "/(api/)?(v[0-9]+/)?(users?|accounts?|profiles?|members?|customers?|clients?|owners?|orders?|invoices?|files?|documents?|records?|items?|objects?|reports?|tickets?|messages?|projects?|teams?|orgs?|organizations?|tenants?)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}([/?#&]|$)",
+    "[?&](file|document|doc|record|object|resource|attachment|template|report|parent|child|owner|account|user)="
+  ]
+}

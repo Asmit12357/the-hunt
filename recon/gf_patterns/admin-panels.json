@@ -1,0 +1,8 @@
+{
+  "flags": "-iE",
+  "patterns": [
+    "/(admin|administrator|admincp|wp-admin|wp-login|manage|manager|management|dashboard|console|controlpanel|control_?panel|backend|backoffice|back-office|cpanel|phpmyadmin|pma|adminer|myadmin|webadmin|siteadmin|sysadmin|superuser|root|staff|moderator)(/|[?.&#]|$)",
+    "/(jsonws|jmx-console|web-console|host-manager|manager/html|server-status|server-info|actuator|swagger-ui|api-docs)(/|[?.&#]|$)",
+    "[?&](admin|is_?admin|role|user_?role|debug|mode|page|action)=(admin|administrator|true|1|dashboard|manage|login|settings|users|config|system|debug)"
+  ]
+}

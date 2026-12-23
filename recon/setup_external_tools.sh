@@ -40,6 +40,30 @@ curl -fsSL --retry 2 -o "${TMP_DIR}/waybackurls.tgz" "$wb_url"
 tar -xzf "${TMP_DIR}/waybackurls.tgz" -C "${TMP_DIR}"
 install -m 0755 "${TMP_DIR}/waybackurls" "${BIN_DIR}/waybackurls"
 
+# tomnomnom/gf has no release binaries; build it with Go when available.
+GO_BIN="$(command -v go || true)"
+if [ -z "${GO_BIN}" ] && [ -x "${HOME}/.local/go/bin/go" ]; then
+  GO_BIN="${HOME}/.local/go/bin/go"
+fi
+if [ -n "${GO_BIN}" ]; then
+  if [ ! -x "${BIN_DIR}/gf" ]; then
+    echo "[*] installing gf ..."
+    GOBIN="${BIN_DIR}" "${GO_BIN}" install github.com/tomnomnom/gf@latest
+  fi
+else
+  echo "[!] Go not found; skipping gf install. Install Go then run: GOBIN=${BIN_DIR} go install github.com/tomnomnom/gf@latest" >&2
+fi
+
+# Install bundled gf patterns into the directory gf actually reads.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GF_PAT_DIR="${HOME}/.gf"
+if [ -d "${HOME}/.config/gf" ]; then
+  GF_PAT_DIR="${HOME}/.config/gf"
+fi
+mkdir -p "${GF_PAT_DIR}"
+cp "${SCRIPT_DIR}/gf_patterns/"*.json "${GF_PAT_DIR}/"
+echo "[*] installed gf patterns into ${GF_PAT_DIR}"
+
 echo "[*] updating nuclei templates ..."
 "${BIN_DIR}/nuclei" -update-templates -disable-update-check >/dev/null 2>&1 || true
 
@@ -54,4 +78,8 @@ echo "[+] installed into ${BIN_DIR}:"
 for t in subfinder httpx nuclei waybackurls; do
   printf '  %-10s %s\n' "$t" "$(${BIN_DIR}/$t -version 2>&1 | head -n 1 | tr -d '\r')"
 done
+if [ -x "${BIN_DIR}/gf" ]; then
+  printf '  %-10s %s\n' "gf" "${BIN_DIR}/gf ($(find "${GF_PAT_DIR}" -maxdepth 1 -name '*.json' | wc -l | tr -d ' ') pattern files)"
+fi
+echo "[+] gf patterns: ${GF_PAT_DIR}"
 echo "[+] AuthSlicer reference: ${HOME}/.local/share/security-tools/AuthSlicer"

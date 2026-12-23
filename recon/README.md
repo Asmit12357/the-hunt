@@ -19,7 +19,9 @@ Polite reconnaissance for the **NASA Vulnerability Disclosure Program on Bugcrow
 | `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, optional external tools, reports |
 | `wayback_subs.py` | Standalone per-subdomain Wayback/CDX harvesting for archived URLs, cached pages, parameters, and endpoints |
 | `httpx_filter_401_403.py` | Probes a host list with httpx and splits responses into 401/403 auth-gated candidates |
-| `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template), and waybackurls into `~/.local/bin`, and fetches AuthSlicer for reference |
+| `gf_url_filter.py` | Offline filter for cached URLs/endpoints using `gf` patterns for IDOR, sensitive data, tokens, and admin panels |
+| `gf_patterns/` | Bundled tomnomnom/gf pattern files copied into `~/.gf` (or `~/.config/gf`) |
+| `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template), waybackurls, and gf (when Go is available) into `~/.local/bin`; copies gf patterns; fetches AuthSlicer for reference |
 | `output/<domain>/` | Results for each target (`summary.json`, `report.md`, lists, `raw/`) |
 
 ## Usage
@@ -39,6 +41,10 @@ python3 recon/wayback_subs.py globe.gov \
   --hosts-file ../nasa/recon/output/globe.gov/subdomains.txt \
   --out ../nasa/recon/output/globe.gov/wayback_subs \
   --delay 1.0 --limit 5000 --resume
+
+# Offline gf filter over cached/archived URLs and endpoints (no network requests)
+python3 recon/gf_url_filter.py --domain globe.gov \
+  --out ../nasa/recon/output/globe.gov/gf_filter
 
 # Passive only — subdomains + historical URLs, no requests to NASA hosts
 python3 recon/recon.py nasa.gov --passive-only --subfinder
@@ -158,6 +164,47 @@ python3 recon/httpx_filter_401_403.py \
 
 Outputs: `status_401_hosts.txt`, `status_403_hosts.txt`, `auth_gated_hosts.txt`,
 matching URL lists, `auth_gated.tsv`, `httpx_matches.jsonl`, and `summary.json`.
+
+## GF cached-URL filter (`gf_url_filter.py`)
+
+Uses [tomnomnom/gf](https://github.com/tomnomnom/gf) locally to filter archived/cached
+URLs and endpoints from Wayback plus normal recon output into lead categories:
+
+| Pattern | What it flags |
+|---|---|
+| `idor` | object-reference query parameters, numeric/UUID object paths, `file=`/`doc=`/`user=`-style parameters |
+| `sensitive-data` | sensitive parameter names, `.env`/`.git`/backup/dump paths, data export formats |
+| `tokens` | token/key/session parameters and embedded JWTs in cached URLs |
+| `admin-panels` | admin/management paths, debug consoles, Actuator, Swagger UI, API docs, Liferay JSONWS |
+
+```bash
+# Auto-select cached/archived URL + endpoint files for a domain
+python3 recon/gf_url_filter.py --domain globe.gov \
+  --out ../nasa/recon/output/globe.gov/gf_filter
+
+# Or pass specific files
+python3 recon/gf_url_filter.py \
+  ../nasa/recon/output/globe.gov/wayback_subs/wayback_urls.txt \
+  ../nasa/recon/output/globe.gov/wayback_subs/endpoints_interesting.txt \
+  --out ../nasa/recon/output/globe.gov/gf_filter
+
+# Single category
+python3 recon/gf_url_filter.py --domain nasa.gov --patterns idor
+```
+
+- Runs **entirely offline**: it only reads local URL files and invokes local `gf`/`grep`;
+  it sends **no network requests** to NASA hosts or archive.org.
+- Explicit file arguments are processed as-is; `--domain` alone auto-selects the known
+  Wayback and recon URL files for that domain.
+- Copies the bundled `gf_patterns/*.json` into `~/.gf` (or `~/.config/gf`, whichever
+  gf uses) unless `--no-install-patterns` is passed. `setup_external_tools.sh` installs
+  `gf` via Go when Go is available and copies the patterns.
+- Scope-checks URLs against the NASA VDP roots (`nasa.gov`, `usgeo.gov`, `globe.gov`)
+  before matching; with `--domain`, only that root is kept.
+- Outputs: `gf_input_urls.txt`, per-pattern `gf_<pattern>.txt`, `gf_all_matches.txt`,
+  `gf_multi_category.txt`, `gf_matches.tsv`, `gf_by_host.tsv`, and `gf_summary.json`.
+- Matches are **unvalidated clues only** — an `id`, token, admin path, or archived
+  `.env` URL is not a vulnerability. Verify manually and only report reproducible impact.
 
 ## Per-subdomain Wayback script (`wayback_subs.py`)
 

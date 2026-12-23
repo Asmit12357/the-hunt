@@ -1,0 +1,8 @@
+{
+  "flags": "-iE",
+  "patterns": [
+    "[?&](password|passwd|pwd|pass|secret|client_?secret|api_?key|apikey|access_?key|private_?key|secret_?key|auth_?token|access_?token|refresh_?token|id_?token|bearer|session|session_?id|sessionid|jwt|ssn|social_?security|credit_?card|card_?number|cvv|cvc|passport|license_?number|tax_?id|ein|dob|date_?of_?birth|email|e-?mail|phone|mobile|address|medical|patient|health|salary|credential|username|user_?name)=",
+    "/(\\.env|\\.git|\\.svn|credentials|secrets?|backup|backups|dump|dumps|export|exports|private|internal|id_rsa|\\.sql|\\.bak|\\.old|\\.zip|\\.tar|\\.gz|\\.csv|\\.xlsx|\\.pem|\\.p12|\\.pfx|\\.key)([?#&/]|$)",
+    "[?&](download|export|file|path|document|attachment|report|data|table|format)=(csv|xlsx?|json|xml|sql|zip|tar|gz|bak|dump|export|full|all|raw)"
+  ]
+}
