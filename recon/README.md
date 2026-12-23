@@ -18,6 +18,7 @@ Polite reconnaissance for the **NASA Vulnerability Disclosure Program on Bugcrow
 | `reconlib.py` | Polite HTTP client, scope checks, passive sources, HTML/JS parsing, tech fingerprinting |
 | `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, optional external tools, reports |
 | `wayback_subs.py` | Standalone per-subdomain Wayback/CDX harvesting for archived URLs, cached pages, parameters, and endpoints |
+| `httpx_filter_401_403.py` | Probes a host list with httpx and splits responses into 401/403 auth-gated candidates |
 | `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template), and waybackurls into `~/.local/bin`, and fetches AuthSlicer for reference |
 | `output/<domain>/` | Results for each target (`summary.json`, `report.md`, lists, `raw/`) |
 
@@ -141,6 +142,22 @@ python3 recon/recon.py globe.gov --all-tools \
 | `raw/pages/` | Saved crawled HTML pages |
 | `raw/js/` | Saved in-scope JS files |
 | `raw/docs/` | Saved public Swagger/OpenAPI JSON specs |
+
+## HTTP 401/403 filter via httpx (`httpx_filter_401_403.py`)
+
+Filters a host list down to auth-gated responses using httpx (`-mc 401,403`), with
+rate limiting and JSON parsing. This only identifies 401/403 candidates; it does not
+attempt auth bypass or run AuthSlicer.
+
+```bash
+python3 recon/httpx_filter_401_403.py \
+  --hosts-file ../nasa/recon/output/globe.gov/subdomains.txt \
+  --out ../nasa/recon/output/globe.gov/httpx_401_403 \
+  --rate-limit 2 --threads 1 --timeout 12
+```
+
+Outputs: `status_401_hosts.txt`, `status_403_hosts.txt`, `auth_gated_hosts.txt`,
+matching URL lists, `auth_gated.tsv`, `httpx_matches.jsonl`, and `summary.json`.
 
 ## Per-subdomain Wayback script (`wayback_subs.py`)
 
