@@ -4,29 +4,39 @@ Polite reconnaissance for the **NASA Vulnerability Disclosure Program on Bugcrow
 (<https://bugcrowd.com/nasa-vdp>). Built for manual research against `globe.gov`,
 `nasa.gov`, and `usgeo.gov` (plus their subdomains).
 
-> **Not a vulnerability scanner.** It performs passive discovery and low-rate, GET-only
-> observation. It does not fuzz, brute-force, authenticate, submit forms, or send exploit
-> payloads. Everything in the output is a lead for manual review, not a finding.
+> **Not an exploitation scanner.** It performs passive discovery and low-rate, GET-only
+> observation. Optional external stages are available: Subfinder (passive hostnames),
+> httpx (probing), nuclei (restricted to the non-intrusive info/tech-detect template),
+> and an AuthSlicer-style header check on baseline 401/403 hosts. It does not fuzz,
+> brute-force, authenticate, submit forms, or send exploit payloads. Everything in the
+> output is a lead for manual review, not a finding.
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `reconlib.py` | Polite HTTP client, scope checks, passive sources, HTML/JS parsing, tech fingerprinting |
-| `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, reports |
+| `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, optional external tools, reports |
+| `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template) into `~/.local/bin`, and fetches AuthSlicer for reference |
 | `output/<domain>/` | Results for each target (`summary.json`, `report.md`, lists, `raw/`) |
 
 ## Usage
 
 ```bash
-# Full run (recommended for the selected target)
-python3 nasa-vdp/recon.py globe.gov
+# Install optional external tools once
+bash recon/setup_external_tools.sh
+
+# Full run with all optional tool stages
+python3 recon/recon.py globe.gov --all-tools
+
+# Same, keeping outputs in the private workspace
+python3 recon/recon.py globe.gov --all-tools --out ../nasa/recon/output/globe.gov
 
 # Passive only — subdomains + historical URLs, no requests to NASA hosts
-python3 nasa-vdp/recon.py nasa.gov --passive-only
+python3 recon/recon.py nasa.gov --passive-only --subfinder
 
 # Useful knobs
-python3 nasa-vdp/recon.py globe.gov \
+python3 recon/recon.py globe.gov --all-tools \
   --max-pages 150 --max-depth 2 --max-js 50 \
   --max-hosts 250 --delay 0.35 --timeout 12 \
   --max-wayback 3000 --max-commoncrawl 3000 --certspotter-pages 10
@@ -48,6 +58,11 @@ python3 nasa-vdp/recon.py globe.gov \
 | `--certspotter-pages` | `10` | Cert Spotter pages (100 certs/page) |
 | `--no-wayback` | off | Skip Wayback CDX |
 | `--skip-dns` | off | Skip DNS resolution |
+| `--all-tools` | off | Enable Subfinder, httpx, nuclei (safe info/tech only), and AuthSlicer stages |
+| `--subfinder` | off | Passive subdomain discovery via Subfinder |
+| `--httpx` | off | Probe hosts with ProjectDiscovery httpx (reuses global rate limit) |
+| `--nuclei` | off | Run ONLY `http/technologies/tech-detect.yaml` (info severity; no fuzz/intrusive/exploit templates) |
+| `--authslicer` | off | Run AuthSlicer's 24 spoofed headers against baseline 401/403 hosts via the global limiter |
 | `--out` | `output/<domain>` | Output directory |
 | `--unsafe-any-domain` | off | Bypass the NASA VDP root allowlist (separate authorization only) |
 
@@ -62,6 +77,8 @@ python3 nasa-vdp/recon.py globe.gov \
 - AWS WAF challenges (`x-amzn-waf-action: challenge`) are detected and skipped — not bypassed.
 - Bounded body sizes, redirect targets checked for scope, no out-of-scope requests.
 - Cookie values and JS secret values are **not** stored; only cookie names/flags and keyword identifiers.
+- External tools are optional and opt-in. Subfinder only queries passive sources; httpx is rate-limited; nuclei is restricted to the single info/tech-detect template; AuthSlicer's payload set is integrated into the Python rate limiter (no upstream burst behavior) and only runs where the baseline is already 401/403.
+- A changed status after a spoofed header (e.g. 403 → 200) is recorded as a **candidate only**. Validate manually: WAF/custom error pages, redirects, and public pages can produce false positives.
 
 ## What it collects
 
@@ -79,6 +96,7 @@ python3 nasa-vdp/recon.py globe.gov \
 - In-scope JS download + URL/endpoint/param extraction + source-map references + keyword identifiers
 - Public Swagger/OpenAPI specs discovered in pages/JS: paths, methods, parameters, summaries
 - Fingerprinting: server/powered-by headers, cookies, WordPress/Drupal/Joomla/Liferay, React/Next/Vue/Angular, jQuery/Bootstrap/Moment, Swagger UI, GraphQL, etc.
+- Optional external stages: Subfinder hostnames; httpx status/title/tech JSONL; nuclei tech-detect matchers; AuthSlicer header-check candidate status changes.
 
 ## Output layout (`output/<domain>/`)
 
@@ -107,6 +125,11 @@ python3 nasa-vdp/recon.py globe.gov \
 | `source_maps.txt` | Referenced source maps |
 | `cloud_refs.txt` | Referenced cloud/third-party URLs (do not test out-of-scope) |
 | `passive_sources.json` | Per-source host/URL counts and errors |
+| `subfinder.txt` | Hostnames discovered by Subfinder (if enabled) |
+| `httpx.jsonl` | httpx probe results (if enabled) |
+| `nuclei_tech.jsonl` | Nuclei tech-detect matches (if enabled) |
+| `authslicer.json` | Full AuthSlicer header-check results per baseline 401/403 target |
+| `authslicer_hits.txt` | Candidate status changes only (baseline 401/403 → other status) |
 | `raw/hosts/` | Saved homepage HTML per live host |
 | `raw/pages/` | Saved crawled HTML pages |
 | `raw/js/` | Saved in-scope JS files |

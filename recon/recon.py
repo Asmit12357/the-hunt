@@ -15,6 +15,8 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 import time
 from collections import Counter, defaultdict, deque
@@ -51,6 +53,13 @@ CLOUD_REF_RE = re.compile(
     r"amazonaws\.com|blob\.core\.windows\.net|storage\.googleapis\.com|azurewebsites\.net|"
     r"cloudfront\.net|digitaloceanspaces\.com|herokuapp\.com|vercel\.app|netlify\.app", re.I
 )
+
+# AuthSlicer (https://github.com/innocentx0/AuthSlicer) header set, run through
+# our global rate limiter instead of the upstream script (which has no delay/timeout).
+AUTHSLICE_HEADERS = ("X-Forwarded-For", "X-Forward-For", "X-Remote-IP", "X-Originating-IP", "X-Remote-Addr", "X-Client-IP")
+AUTHSLICE_VALUES = ("127.0.0.1", "localhost", "192.168.0.1", "::1")
+AUTHSLICE_PAYLOADS = [{h: v} for v in AUTHSLICE_VALUES for h in AUTHSLICE_HEADERS]
+NUCLEI_SAFE_TEMPLATE = Path.home() / "nuclei-templates" / "http" / "technologies" / "tech-detect.yaml"
 
 
 def now_iso() -> str:
@@ -509,6 +518,409 @@ def fetch_api_docs(root, args, limiter, state, out_dir: Path):
         state["api_docs"].append(rec)
 
 
+
+def find_tool(name: str):
+    """Locate an optional external binary without assuming it is on PATH."""
+    candidates = [
+        shutil.which(name),
+        Path.home() / ".local" / "bin" / name,
+        Path.home() / "go" / "bin" / name,
+        Path(__file__).resolve().parent / "bin" / name,
+        Path("/tmp/opencode/bin") / name,
+    ]
+    for c in candidates:
+        if c and Path(c).is_file() and Path(c).stat().st_mode & 0o111:
+            return str(c)
+    return None
+
+
+def subprocess_tail(text: str, limit: int = 300) -> str:
+    return " ".join((text or "").split())[-limit:]
+
+
+def run_subfinder(root, args, passive, out_dir: Path):
+    """Passive-only subdomain discovery via Subfinder (no requests to target hosts)."""
+    started = time.monotonic()
+    meta = {"name": "subfinder", "enabled": True}
+    binary = find_tool("subfinder")
+    if not binary:
+        meta.update({"status": "skipped", "error": "subfinder binary not found"})
+        passive["sources"]["subfinder"] = {**meta, "hosts_found": 0, "urls_found": 0}
+        log("  subfinder: skipped (binary not found)")
+        return meta
+    cmd = [
+        binary, "-d", root, "-silent",
+        "-timeout", str(max(5, int(args.timeout))),
+        "-max-time", "3", "-disable-update-check",
+    ]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        raw = cp.stdout or ""
+        hosts = set()
+        for line in raw.splitlines():
+            h = normalize_subdomain(line.strip(), root)
+            if h:
+                hosts.add(h)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "subfinder.txt").write_text("\n".join(sorted(hosts)) + ("\n" if hosts else ""), encoding="utf-8")
+        passive["hosts"] |= hosts
+        meta.update({
+            "status": "ok" if cp.returncode == 0 else "error",
+            "binary": binary,
+            "hosts_found": len(hosts),
+            "elapsed_sec": round(time.monotonic() - started, 1),
+            "returncode": cp.returncode,
+            "stderr": subprocess_tail(cp.stderr),
+        })
+        if cp.returncode != 0:
+            meta["error"] = f"subfinder exit {cp.returncode}"
+    except subprocess.TimeoutExpired:
+        meta.update({"status": "error", "error": "subfinder timeout", "hosts_found": 0,
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+        log("  subfinder: timeout")
+    except Exception as e:
+        meta.update({"status": "error", "error": f"{type(e).__name__}: {e}", "hosts_found": 0,
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+    passive["sources"]["subfinder"] = {
+        "hosts_found": meta.get("hosts_found", 0), "urls_found": 0,
+        "status": meta.get("status"), "error": meta.get("error"),
+        "elapsed_sec": meta.get("elapsed_sec"),
+    }
+    log(f"  subfinder: {meta.get('hosts_found', 0)} hosts" + (f" (error: {meta.get('error')})" if meta.get("error") else ""))
+    return meta
+
+
+def run_httpx(root, hosts, args, state, probe_records, out_dir: Path):
+    """Probe discovered hosts with ProjectDiscovery httpx at the configured global rate."""
+    started = time.monotonic()
+    meta = {"name": "httpx", "enabled": True, "results": []}
+    binary = find_tool("httpx")
+    if not binary:
+        meta.update({"status": "skipped", "error": "httpx binary not found"})
+        state["external_tools"]["httpx"] = meta
+        return meta
+    scoped = sorted({h for h in hosts if normalize_subdomain(h, root)})[: args.max_hosts]
+    if not scoped:
+        meta.update({"status": "skipped", "error": "no in-scope hosts"})
+        state["external_tools"]["httpx"] = meta
+        return meta
+    raw_dir = out_dir / "raw" / "tools"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    input_path = raw_dir / "httpx_input.txt"
+    input_path.write_text("\n".join(f"https://{h}" for h in scoped) + "\n", encoding="utf-8")
+    rate = max(1, int(1.0 / max(args.delay, 0.25)))
+    cmd = [
+        binary, "-l", str(input_path), "-silent", "-json",
+        "-status-code", "-title", "-tech-detect", "-server", "-web-server",
+        "-follow-redirects", "-rate-limit", str(rate), "-threads", "1",
+        "-timeout", str(max(3, int(args.timeout))), "-retries", "0",
+        "-no-color", "-disable-update-check",
+    ]
+    timeout = min(900, max(120, int(len(scoped) / max(rate, 1) * 3) + 90))
+    records = []
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        for line in (cp.stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            inp = obj.get("input") or obj.get("url") or ""
+            rec = {
+                "input": inp,
+                "host": normalize_subdomain(url_host(inp), root) or obj.get("host"),
+                "url": obj.get("url"),
+                "final_url": obj.get("final_url") or obj.get("url"),
+                "status_code": obj.get("status_code"),
+                "title": obj.get("title"),
+                "webserver": obj.get("webserver"),
+                "tech": obj.get("tech") or [],
+                "cdn_name": obj.get("cdn_name"),
+                "failed": obj.get("failed", False),
+                "error": obj.get("error"),
+            }
+            records.append(rec)
+        meta.update({
+            "status": "ok" if cp.returncode == 0 else "error",
+            "binary": binary,
+            "input_hosts": len(scoped),
+            "hosts_with_response": sum(1 for r in records if r.get("status_code") and not r.get("failed")),
+            "records": len(records),
+            "elapsed_sec": round(time.monotonic() - started, 1),
+            "stderr": subprocess_tail(cp.stderr),
+        })
+        if cp.returncode != 0:
+            meta["error"] = f"httpx exit {cp.returncode}"
+    except subprocess.TimeoutExpired:
+        meta.update({"status": "error", "error": "httpx timeout", "input_hosts": len(scoped),
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+    except Exception as e:
+        meta.update({"status": "error", "error": f"{type(e).__name__}: {e}", "input_hosts": len(scoped),
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+
+    state["httpx_records"] = records
+    (out_dir / "httpx.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8"
+    )
+    # Enrich our own probe records with httpx technologies when the host matches.
+    by_host = {r.get("host"): r for r in probe_records}
+    for rec in records:
+        target = by_host.get(rec.get("host"))
+        if not target:
+            continue
+        tech = list(target.get("tech") or [])
+        for t in rec.get("tech") or []:
+            if t not in tech:
+                tech.append(t)
+        target["tech"] = tech
+    meta["top_tech"] = Counter(t for r in records for t in (r.get("tech") or [])).most_common(20)
+    state["external_tools"]["httpx"] = meta
+    log(f"  httpx: {meta.get('hosts_with_response', 0)}/{len(scoped)} hosts responded")
+    return meta
+
+
+def nuclei_tech_template():
+    candidates = [
+        NUCLEI_SAFE_TEMPLATE,
+        Path.home() / ".local" / "share" / "nuclei-templates" / "http" / "technologies" / "tech-detect.yaml",
+        Path.home() / ".config" / "nuclei-templates" / "http" / "technologies" / "tech-detect.yaml",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def run_nuclei(root, live_records, args, state, out_dir: Path):
+    """Run ONLY nuclei's non-intrusive info/tech-detect template on live hosts."""
+    started = time.monotonic()
+    meta = {
+        "name": "nuclei", "enabled": True, "templates": ["http/technologies/tech-detect.yaml"],
+        "restricted_to": "info severity, tech-detect only; no fuzzing/intrusive/exploit templates",
+        "hits": [],
+    }
+    binary = find_tool("nuclei")
+    template = nuclei_tech_template()
+    if not binary:
+        meta.update({"status": "skipped", "error": "nuclei binary not found"})
+        state["external_tools"]["nuclei"] = meta
+        return meta
+    if not template:
+        meta.update({"status": "skipped", "error": "nuclei tech-detect template not found (run: nuclei -update-templates)"})
+        state["external_tools"]["nuclei"] = meta
+        return meta
+    targets = []
+    seen = set()
+    for r in live_records:
+        if r.get("waf"):
+            continue
+        url = r.get("final_url") if r.get("in_scope_final") and r.get("final_url") else f"https://{r['host']}"
+        if not in_scope_host(url_host(url), root) or url in seen:
+            continue
+        seen.add(url)
+        targets.append(url)
+    if not targets:
+        meta.update({"status": "skipped", "error": "no eligible live targets"})
+        state["external_tools"]["nuclei"] = meta
+        return meta
+    raw_dir = out_dir / "raw" / "tools"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    input_path = raw_dir / "nuclei_targets.txt"
+    input_path.write_text("\n".join(targets) + "\n", encoding="utf-8")
+    rate = max(1, int(1.0 / max(args.delay, 0.25)))
+    cmd = [
+        binary, "-l", str(input_path), "-silent", "-jsonl",
+        "-severity", "info", "-t", str(template),
+        "-no-interactsh", "-rate-limit", str(rate), "-concurrency", "1", "-bulk-size", "1",
+        "-timeout", str(max(3, int(args.timeout))), "-retries", "0",
+        "-disable-update-check",
+    ]
+    timeout = min(900, max(120, int(len(targets) / max(rate, 1) * 3) + 90))
+    hits = []
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        for line in (cp.stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            info = obj.get("info") or {}
+            hits.append({
+                "template_id": obj.get("template-id"),
+                "matcher": obj.get("matcher-name"),
+                "host": obj.get("host"),
+                "url": obj.get("url"),
+                "matched_at": obj.get("matched-at"),
+                "severity": info.get("severity"),
+                "name": info.get("name"),
+                "tags": info.get("tags") or [],
+            })
+        meta.update({
+            "status": "ok" if cp.returncode == 0 else "error",
+            "binary": binary,
+            "template_path": str(template),
+            "targets": len(targets),
+            "hits_count": len(hits),
+            "hosts_matched": len({h.get("host") for h in hits if h.get("host")}),
+            "matchers": Counter(h.get("matcher") for h in hits if h.get("matcher")).most_common(50),
+            "elapsed_sec": round(time.monotonic() - started, 1),
+            "stderr": subprocess_tail(cp.stderr),
+        })
+        if cp.returncode != 0:
+            meta["error"] = f"nuclei exit {cp.returncode}"
+    except subprocess.TimeoutExpired:
+        meta.update({"status": "error", "error": "nuclei timeout", "targets": len(targets),
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+    except Exception as e:
+        meta.update({"status": "error", "error": f"{type(e).__name__}: {e}", "targets": len(targets),
+                     "elapsed_sec": round(time.monotonic() - started, 1)})
+    state["nuclei_records"] = hits
+    (out_dir / "nuclei_tech.jsonl").write_text(
+        "".join(json.dumps(h, ensure_ascii=False) + "\n" for h in hits), encoding="utf-8"
+    )
+    meta["hits"] = hits[:500]
+    state["external_tools"]["nuclei"] = meta
+    log(f"  nuclei: {len(hits)} tech-detect hits across {meta.get('hosts_matched', 0)} hosts")
+    return meta
+
+
+def response_signature(fr):
+    body = fr.get("content") or b""
+    txt = text_of(body, fr.get("headers"), max_chars=30000)
+    m = re.search(r"<title[^>]*>(.*?)</title>", txt, re.I | re.S)
+    title = re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+    return {
+        "status": fr.get("status"),
+        "final_url": fr.get("final_url") or fr.get("url"),
+        "length": len(body),
+        "sha1": hashlib.sha1(body).hexdigest()[:16],
+        "title": title,
+        "location": (fr.get("headers") or {}).get("location", ""),
+    }
+
+
+def run_authslicer(root, state, args, limiter, out_dir: Path):
+    """Rate-limited AuthSlicer header check against hosts whose baseline is 401/403.
+
+    Only baseline 401/403 targets are tested, and every request goes through the
+    shared RateLimiter. A changed status is recorded as a hypothesis, never proof.
+    """
+    started = time.monotonic()
+    meta = {
+        "name": "authslicer", "enabled": True,
+        "engine": "AuthSlicer payload set integrated with global rate limiter",
+        "reference": "https://github.com/innocentx0/AuthSlicer",
+        "payloads": len(AUTHSLICE_PAYLOADS),
+        "note": "Only 401/403 baselines tested; status change (e.g. 200) is a candidate needing manual validation, not a bypass.",
+    }
+    candidates = []
+    seen = set()
+    for r in state.get("probe_records", []):
+        if r.get("live") and r.get("status") in (401, 403) and not r.get("waf"):
+            url = r.get("final_url") or f"https://{r['host']}"
+            if in_scope_host(url_host(url), root) and url not in seen:
+                seen.add(url)
+                candidates.append((r["host"], url))
+    for p in state.get("pages", []):
+        if p.get("status") in (401, 403) and not p.get("waf"):
+            url = p.get("url") or ""
+            if url and in_scope_host(url_host(url), root) and url not in seen:
+                seen.add(url)
+                candidates.append((url_host(url), url))
+    candidates = candidates[:60]
+    if not candidates:
+        meta.update({"status": "skipped", "error": "no baseline 401/403 in-scope hosts", "targets_checked": 0})
+        state["external_tools"]["authslicer"] = meta
+        log("  authslicer: no baseline 401/403 targets")
+        return meta
+
+    results = []
+    total_attempts = 0
+    total_hits = 0
+    for host, url in candidates:
+        base = fetch(url, limiter, timeout=args.timeout, max_bytes=300_000)
+        if not base.get("ok"):
+            results.append({"host": host, "url": url, "baseline": {"error": base.get("error")},
+                            "attempts_checked": 0, "candidate_hits": [], "attempts": []})
+            continue
+        bsig = response_signature(base)
+        if bsig["status"] not in (401, 403):
+            results.append({"host": host, "url": url, "baseline": bsig,
+                            "skipped": f"baseline is {bsig['status']}, not 401/403",
+                            "attempts_checked": 0, "candidate_hits": [], "attempts": []})
+            continue
+        attempts = []
+        hits = []
+        status_counts = Counter()
+        rate_limited = False
+        for payload in AUTHSLICE_PAYLOADS:
+            header, value = next(iter(payload.items()))
+            fr = fetch(url, limiter, timeout=args.timeout, max_bytes=300_000, headers=payload)
+            total_attempts += 1
+            if not fr.get("ok"):
+                attempts.append({"header": header, "value": value, "error": fr.get("error")})
+                continue
+            sig = response_signature(fr)
+            status_counts[str(sig["status"])] += 1
+            changed_status = sig["status"] != bsig["status"]
+            changed_body = sig["sha1"] != bsig["sha1"]
+            attempt = {
+                "header": header, "value": value,
+                "status": sig["status"], "final_url": sig["final_url"],
+                "length": sig["length"], "sha1": sig["sha1"],
+                "changed_status": changed_status, "changed_body": changed_body,
+                "location": sig["location"],
+            }
+            attempts.append(attempt)
+            if sig["status"] not in (401, 403):
+                hit = {**attempt, "candidate_200": sig["status"] == 200}
+                hits.append(hit)
+                total_hits += 1
+            if sig["status"] == 429 or (fr.get("headers") or {}).get("retry-after"):
+                rate_limited = True
+                break
+            if sig["status"] == 503:
+                # Back off for this host rather than piling requests onto a failing service/WAF.
+                rate_limited = True
+                break
+        results.append({
+            "host": host, "url": url, "baseline": bsig,
+            "attempts_checked": len(attempts),
+            "status_counts": dict(status_counts),
+            "rate_limited": rate_limited,
+            "candidate_hits": hits,
+            "attempts": attempts,
+        })
+    state["authslicer_results"] = results
+    state["external_tools"]["authslicer"] = {
+        **meta,
+        "status": "ok",
+        "binary": "integrated-python-engine",
+        "targets_checked": sum(1 for r in results if r.get("attempts_checked")),
+        "targets_skipped": sum(1 for r in results if r.get("skipped") or (r.get("baseline") or {}).get("error")),
+        "attempts": total_attempts,
+        "candidate_hits": total_hits,
+        "elapsed_sec": round(time.monotonic() - started, 1),
+    }
+    (out_dir / "authslicer.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    hit_lines = []
+    for res in results:
+        for hit in res.get("candidate_hits", []):
+            hit_lines.append(
+                f"{res['host']}\t{(res.get('baseline') or {}).get('status')}\t"
+                f"{hit['header']}: {hit['value']}\t{hit['status']}\t{hit.get('changed_body')}\t{hit.get('final_url')}"
+            )
+    (out_dir / "authslicer_hits.txt").write_text("\n".join(hit_lines) + ("\n" if hit_lines else ""), encoding="utf-8")
+    log(f"  authslicer: {meta.get('payloads')} headers x {len(candidates)} targets -> {total_hits} candidate status change(s)")
+    return state["external_tools"]["authslicer"]
+
+
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -683,6 +1095,24 @@ def build_outputs(root, args, passive, probe_records, state, ip_map, out_dir: Pa
         u for u in list(state["urls"]) + external_sorted if CLOUD_REF_RE.search(u)
     })[:200]
     write_text(out_dir / "cloud_refs.txt", "\n".join(cloud_refs) + ("\n" if cloud_refs else ""))
+    if state.get("httpx_records"):
+        write_text(out_dir / "httpx.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in state["httpx_records"]))
+    if state.get("nuclei_records") is not None and state.get("external_tools", {}).get("nuclei"):
+        write_text(out_dir / "nuclei_tech.jsonl", "".join(json.dumps(h, ensure_ascii=False) + "\n" for h in state.get("nuclei_records", [])))
+    if state.get("authslicer_results"):
+        write_text(out_dir / "authslicer.json", json.dumps(state["authslicer_results"], indent=2))
+    auth_hits = []
+    for res in state.get("authslicer_results", []):
+        for hit in res.get("candidate_hits", []):
+            auth_hits.append({
+                "host": res.get("host"), "url": res.get("url"),
+                "baseline_status": (res.get("baseline") or {}).get("status"),
+                "header": hit.get("header"), "value": hit.get("value"),
+                "status": hit.get("status"), "final_url": hit.get("final_url"),
+                "changed_status": hit.get("changed_status"),
+                "changed_body": hit.get("changed_body"),
+                "candidate_200": hit.get("candidate_200"),
+            })
     kw_counter = Counter()
     for kws in kw_hits_map.values():
         for k in kws:
@@ -721,8 +1151,19 @@ def build_outputs(root, args, passive, probe_records, state, ip_map, out_dir: Pa
         "top_endpoints": [{"score": s, "url": u} for s, u in scored[:100]],
         "api_like_url_count": len(api_like),
         "interesting_endpoint_count": len(scored),
+        "authslicer_hits": auth_hits[:200],
+        "authslicer_hit_count": len(auth_hits),
     }
 
+    ext_summary = {}
+    for name, meta in (state.get("external_tools") or {}).items():
+        m = dict(meta)
+        if name == "nuclei":
+            m["hits"] = (m.get("hits") or [])[:200]
+        if name == "httpx":
+            m["results"] = state.get("httpx_records", [])[:500]
+        ext_summary[name] = m
+    auth_meta = (state.get("external_tools") or {}).get("authslicer") or {}
     js_fetched = sum(1 for j in state["js_records"] if j.get("status") == 200 and not j.get("error"))
     counts = {
         "subdomains_discovered": len(hosts),
@@ -744,6 +1185,10 @@ def build_outputs(root, args, passive, probe_records, state, ip_map, out_dir: Pa
         "api_doc_endpoints": len(doc_eps),
         "parameters_unique": len(param_rows),
         "source_maps": len(state["source_maps"]),
+        "httpx_hosts": (state.get("external_tools", {}).get("httpx") or {}).get("hosts_with_response", 0),
+        "nuclei_tech_hits": len(state.get("nuclei_records", [])),
+        "authslicer_targets": auth_meta.get("targets_checked", 0),
+        "authslicer_candidate_hits": len(auth_hits),
         "failed_passive_sources": sum(1 for v in passive["sources"].values() if v.get("error")),
     }
     failures = {
@@ -778,6 +1223,7 @@ def build_outputs(root, args, passive, probe_records, state, ip_map, out_dir: Pa
         "parameters": params_json,
         "api_docs": state["api_docs"],
         "api_doc_endpoints": doc_eps[:1000],
+        "external_tools": ext_summary,
         "leads": leads,
         "crawl_stats": state["crawl_stats"],
         "failures": failures,
@@ -786,7 +1232,8 @@ def build_outputs(root, args, passive, probe_records, state, ip_map, out_dir: Pa
             "external_urls.txt", "sitemap_urls.txt", "endpoints_interesting.txt",
             "api_endpoints.txt", "api_docs_paths.txt", "auth_endpoints.txt", "parameters.txt", "parameters.json",
             "forms.json", "js_files.txt", "js_interesting.txt", "source_maps.txt",
-            "cloud_refs.txt", "summary.json", "report.md", "raw/",
+            "cloud_refs.txt", "httpx.jsonl", "nuclei_tech.jsonl", "authslicer.json", "authslicer_hits.txt",
+            "subfinder.txt", "summary.json", "report.md", "raw/",
         ],
     }
     write_text(out_dir / "summary.json", json.dumps(summary, indent=2))
@@ -828,6 +1275,10 @@ def render_report(summary: dict) -> str:
         ("api_doc_specs", "API specs fetched (Swagger/OpenAPI)"),
         ("api_doc_endpoints", "Documented API endpoints"),
         ("source_maps", "Source map references"),
+        ("httpx_hosts", "httpx hosts with response"),
+        ("nuclei_tech_hits", "Nuclei info/tech-detect hits"),
+        ("authslicer_targets", "AuthSlicer baseline 401/403 targets checked"),
+        ("authslicer_candidate_hits", "AuthSlicer candidate status changes (hypotheses)"),
     ]:
         a(f"- **{label}:** {c.get(key, 0)}")
     a("")
@@ -870,6 +1321,34 @@ def render_report(summary: dict) -> str:
             a(f"- {t}: {n} host(s)")
         a("")
 
+    ext = summary.get("external_tools") or {}
+    if ext:
+        a("## External tools\n")
+        sm = ext.get("subfinder")
+        if sm:
+            a(f"- **Subfinder:** {sm.get('status')} — {sm.get('hosts_found', 0)} host(s)"
+              + (f" (error: {sm.get('error')})" if sm.get("error") else ""))
+        hm = ext.get("httpx")
+        if hm:
+            a(f"- **httpx:** {hm.get('status')} — {hm.get('hosts_with_response', 0)}/{hm.get('input_hosts', 0)} host(s) responded"
+              + (f" (error: {hm.get('error')})" if hm.get("error") else ""))
+            if hm.get("top_tech"):
+                a("  - Top tech: " + ", ".join(f"{t} ({n})" for t, n in hm["top_tech"][:15]))
+        nm = ext.get("nuclei")
+        if nm:
+            a(f"- **Nuclei:** {nm.get('status')} — {nm.get('hits_count', len(nm.get('hits') or []))} hit(s) across {nm.get('hosts_matched', 0)} host(s)"
+              + (f" (error: {nm.get('error')})" if nm.get("error") else ""))
+            a(f"  - Templates: {', '.join(nm.get('templates') or [])} — {nm.get('restricted_to', '')}")
+            if nm.get("matchers"):
+                a("  - Matchers: " + ", ".join(f"{m} ({n})" for m, n in nm["matchers"][:20]))
+        am = ext.get("authslicer")
+        if am:
+            a(f"- **AuthSlicer (integrated):** {am.get('status')} — {am.get('targets_checked', 0)} target(s), "
+              f"{am.get('attempts', 0)} header request(s), {am.get('candidate_hits', 0)} candidate status change(s)"
+              + (f" (error: {am.get('error')})" if am.get("error") else ""))
+            a("  - " + str(am.get("note", "")))
+        a("")
+
     a("## Leads to review manually (not findings)\n")
     if leads.get("nonprod_named_hosts"):
         a("### Non-production-looking hostnames\n")
@@ -906,6 +1385,12 @@ def render_report(summary: dict) -> str:
         a("### Auth-gated hosts (401/403, no WAF challenge)\n")
         for h in leads["auth_gated_hosts"]:
             a(f"- `{h}`")
+        a("")
+    if leads.get("authslicer_hits"):
+        a(f"### AuthSlicer-style header-check candidates ({leads.get('authslicer_hit_count', len(leads['authslicer_hits']))})\n")
+        a("Status changes after spoofed headers are **candidates only**, not confirmed bypasses. Validate manually and check for WAF/custom error pages.\n")
+        for hit in leads["authslicer_hits"][:80]:
+            a(f"- `{hit.get('host')}` baseline {hit.get('baseline_status')} → {hit.get('status')} with `{hit.get('header')}: {hit.get('value')}` (body changed: {hit.get('changed_body')}; final: `{hit.get('final_url')}`)")
         a("")
     if leads.get("waf_challenged_hosts"):
         a("### WAF-challenged hosts\n")
@@ -1004,7 +1489,14 @@ def main(argv=None) -> int:
     parser.add_argument("--certspotter-pages", type=int, default=10)
     parser.add_argument("--no-wayback", action="store_true")
     parser.add_argument("--skip-dns", action="store_true")
+    parser.add_argument("--all-tools", action="store_true", help="enable subfinder, httpx, nuclei (safe info/tech only), and authslicer")
+    parser.add_argument("--subfinder", action="store_true", help="run Subfinder passive subdomain discovery")
+    parser.add_argument("--httpx", action="store_true", help="run ProjectDiscovery httpx host probing")
+    parser.add_argument("--nuclei", action="store_true", help="run nuclei info/tech-detect template only (no fuzzing/exploit templates)")
+    parser.add_argument("--authslicer", action="store_true", help="run rate-limited AuthSlicer header check on baseline 401/403 hosts")
     args = parser.parse_args(argv)
+    if args.all_tools:
+        args.subfinder = args.httpx = args.nuclei = args.authslicer = True
 
     root = re.sub(r"^https?://", "", args.domain.strip().lower()).split("/")[0].strip(".")
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", root):
@@ -1039,11 +1531,19 @@ def main(argv=None) -> int:
         "api_doc_endpoints": [],
         "crawl_failures": [],
         "crawl_stats": {},
+        "external_tools": {},
+        "httpx_records": [],
+        "nuclei_records": [],
+        "authslicer_results": [],
     }
+    if args.subfinder:
+        log("external: subfinder ...")
+        state["external_tools"]["subfinder"] = run_subfinder(root, args, passive, out_dir)
     hosts = sorted(passive["hosts"])
     log(f"passive discovery: {len(hosts)} unique in-scope subdomains, {len(state['urls'])} URLs")
 
     probe_records = []
+    state["probe_records"] = probe_records
     ip_map = {}
     if not args.passive_only:
         if args.skip_dns:
@@ -1123,6 +1623,15 @@ def main(argv=None) -> int:
         log("fetching discovered API specs ...")
         fetch_api_docs(root, args, limiter, state, out_dir)
         log(f"API docs: {len(state['api_docs'])} docs, {len(state['api_doc_endpoints'])} documented endpoints")
+        if args.httpx:
+            log("external: httpx ...")
+            run_httpx(root, hosts, args, state, probe_records, out_dir)
+        if args.nuclei:
+            log("external: nuclei (info/tech-detect only) ...")
+            run_nuclei(root, live_records, args, state, out_dir)
+        if args.authslicer:
+            log("external: authslicer (rate-limited, baseline 401/403 only) ...")
+            run_authslicer(root, state, args, limiter, out_dir)
 
     state["duration_sec"] = round(time.time() - started_ts, 1)
     summary = build_outputs(root, args, passive, probe_records, state, ip_map, out_dir, started_iso)
