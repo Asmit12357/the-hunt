@@ -7,13 +7,15 @@ Personal bug bounty / vulnerability disclosure research workspace.
 ```
 the-hunt/
 ├── README.md
-└── recon/          # recon tooling, notes, and local run outputs (outputs ignored by git)
+└── recon/          # reusable recon tooling and notes
 ```
 
 ## Recon
 
-`recon/` holds the reusable reconnaissance toolkit and target outputs.
+`recon/` holds the reusable reconnaissance toolkit.
 See [`recon/README.md`](recon/README.md) for usage, safety rails, and output layout.
+
+Target-specific run outputs are kept out of this public repo (they live in a private workspace).
 
 Current focus: NASA Vulnerability Disclosure Program (Bugcrowd) — `globe.gov`, `nasa.gov`, `usgeo.gov`.
 

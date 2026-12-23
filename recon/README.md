@@ -82,6 +82,10 @@ python3 nasa-vdp/recon.py globe.gov \
 
 ## Output layout (`output/<domain>/`)
 
+> **Public repo note:** run outputs are intentionally **not** committed here. They can include
+> target-specific leads and recon data, so they are stored separately in a private workspace.
+> Use `--out /path/outside/this/repo/<domain>` when running the script.
+
 | File | Contents |
 |---|---|
 | `report.md` | Human-readable summary, live hosts table, leads grouped for manual review |
