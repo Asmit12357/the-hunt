@@ -32,6 +32,14 @@ fetch_latest_zip projectdiscovery/subfinder subfinder
 fetch_latest_zip projectdiscovery/httpx httpx
 fetch_latest_zip projectdiscovery/nuclei nuclei
 
+# tomnomnom/waybackurls distributes a Linux tarball, not a zip.
+echo "[*] downloading waybackurls ..."
+wb_url="$(curl -fsSL "https://api.github.com/repos/tomnomnom/waybackurls/releases/latest" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); a=[x for x in d["assets"] if "linux_'"$goarch"'" in x["name"] and x["name"].endswith(".tgz")]; print(a[0]["browser_download_url"])')"
+curl -fsSL --retry 2 -o "${TMP_DIR}/waybackurls.tgz" "$wb_url"
+tar -xzf "${TMP_DIR}/waybackurls.tgz" -C "${TMP_DIR}"
+install -m 0755 "${TMP_DIR}/waybackurls" "${BIN_DIR}/waybackurls"
+
 echo "[*] updating nuclei templates ..."
 "${BIN_DIR}/nuclei" -update-templates -disable-update-check >/dev/null 2>&1 || true
 
@@ -43,7 +51,7 @@ if [ ! -d "${HOME}/.local/share/security-tools/AuthSlicer" ]; then
 fi
 
 echo "[+] installed into ${BIN_DIR}:"
-for t in subfinder httpx nuclei; do
+for t in subfinder httpx nuclei waybackurls; do
   printf '  %-10s %s\n' "$t" "$(${BIN_DIR}/$t -version 2>&1 | head -n 1 | tr -d '\r')"
 done
 echo "[+] AuthSlicer reference: ${HOME}/.local/share/security-tools/AuthSlicer"

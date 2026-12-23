@@ -17,7 +17,8 @@ Polite reconnaissance for the **NASA Vulnerability Disclosure Program on Bugcrow
 |---|---|
 | `reconlib.py` | Polite HTTP client, scope checks, passive sources, HTML/JS parsing, tech fingerprinting |
 | `recon.py` | CLI: probing, robots/sitemaps, crawl, JS analysis, Swagger/OpenAPI doc parsing, optional external tools, reports |
-| `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template) into `~/.local/bin`, and fetches AuthSlicer for reference |
+| `wayback_subs.py` | Standalone per-subdomain Wayback/CDX harvesting for archived URLs, cached pages, parameters, and endpoints |
+| `setup_external_tools.sh` | Installs Subfinder, httpx, nuclei (+ tech template), and waybackurls into `~/.local/bin`, and fetches AuthSlicer for reference |
 | `output/<domain>/` | Results for each target (`summary.json`, `report.md`, lists, `raw/`) |
 
 ## Usage
@@ -31,6 +32,12 @@ python3 recon/recon.py globe.gov --all-tools
 
 # Same, keeping outputs in the private workspace
 python3 recon/recon.py globe.gov --all-tools --out ../nasa/recon/output/globe.gov
+
+# Per-subdomain Wayback/CDX harvest (passive archive.org queries only)
+python3 recon/wayback_subs.py globe.gov \
+  --hosts-file ../nasa/recon/output/globe.gov/subdomains.txt \
+  --out ../nasa/recon/output/globe.gov/wayback_subs \
+  --delay 1.0 --limit 5000 --resume
 
 # Passive only — subdomains + historical URLs, no requests to NASA hosts
 python3 recon/recon.py nasa.gov --passive-only --subfinder
@@ -134,6 +141,24 @@ python3 recon/recon.py globe.gov --all-tools \
 | `raw/pages/` | Saved crawled HTML pages |
 | `raw/js/` | Saved in-scope JS files |
 | `raw/docs/` | Saved public Swagger/OpenAPI JSON specs |
+
+## Per-subdomain Wayback script (`wayback_subs.py`)
+
+Runs one Wayback CDX query per subdomain (from `subdomains.txt`) to recover URLs that
+live crawling and normal content discovery miss: archived endpoints, cached pages,
+query-bearing URLs, old parameters, and paths that no longer appear on the site.
+
+```bash
+python3 recon/wayback_subs.py globe.gov \
+  --hosts-file ../nasa/recon/output/globe.gov/subdomains.txt \
+  --out ../nasa/recon/output/globe.gov/wayback_subs
+```
+
+- Default engine `cdx` queries the public Wayback CDX API directly and keeps status, MIME type, timestamp, and length metadata. It is polite: sequential by default with a 1s delay, retries with backoff on 429/5xx, and `--resume` reuses saved per-host raw responses.
+- `--engine waybackurls` invokes the installed `waybackurls` binary per subdomain if you prefer the tool itself (URLs only, no status metadata).
+- It only contacts `web.archive.org`; it sends **no requests to NASA hosts**.
+- Outputs: `wayback_urls.txt`, `wayback_urls.tsv`, `cache_urls_200.txt`, `urls_with_params.txt`, `endpoints_interesting.txt`, `parameters.txt`, `hosts_wayback.tsv`, `wayback_summary.json`, and `raw/cdx/`.
+- Archived URLs are historical leads only. Some may now be removed, protected, or out of scope; validate manually before reporting.
 
 ## Target selection (Dec 2026 baseline)
 
